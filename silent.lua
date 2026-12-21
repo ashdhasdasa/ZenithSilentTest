@@ -1,7 +1,7 @@
 -- ============================================================
--- Silent Aim v36.4.0 — v36.2.1 + anti-recoil + anti-spread (GunFeel override)
+-- Silent Aim v36.4.1 — v36.2.1 + anti-recoil + anti-spread (GunFeel override)
 -- ============================================================
-print("[SA-v36.4.0] ==== LOAD ====")
+print("[SA-v36.4.1] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -103,7 +103,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -170, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "SA-v36.4.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "SA-v36.4.1 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 11; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -280,7 +280,7 @@ end
 --   spread     -> all profile pairs set to {0, 0}, so computeShot adds 0
 --                 random spread (t3.value is clamped into the pair range)
 local gun = { gf = nil, on = false, err = "wait" }
-local origFn = { recoilStep = nil, kickStep = nil, kickShot = nil, setWeapon = nil }
+local origFn = { recoilStep = nil, kickStep = nil, kickShot = nil, setWeapon = nil, spreadStep = nil }
 local spreadSaved = setmetatable({}, { __mode = "k" })
 
 local function stubRecoilStep() return Vector2.zero end
@@ -324,6 +324,7 @@ local function applyGunPatches()
     if not origFn.recoilStep then origFn.recoilStep = gun.gf.recoilStep end
     if not origFn.kickStep then origFn.kickStep = gun.gf.kickStep end
     if not origFn.kickShot then origFn.kickShot = gun.gf.kickShot end
+    if not origFn.spreadStep then origFn.spreadStep = gun.gf.spreadStep end
     gun.gf.recoilStep = stubRecoilStep
     gun.gf.kickStep   = stubKickStep
     gun.gf.kickShot   = stubKickShot
@@ -339,8 +340,9 @@ local function restoreGunPatches()
     if origFn.recoilStep then pcall(function() gun.gf.recoilStep = origFn.recoilStep end) end
     if origFn.kickStep then pcall(function() gun.gf.kickStep = origFn.kickStep end) end
     if origFn.kickShot then pcall(function() gun.gf.kickShot = origFn.kickShot end) end
+    if origFn.spreadStep then pcall(function() gun.gf.spreadStep = origFn.spreadStep end) end
     if origFn.setWeapon then pcall(function() gun.gf.setWeapon = origFn.setWeapon end) end
-    origFn.recoilStep, origFn.kickStep, origFn.kickShot, origFn.setWeapon = nil, nil, nil, nil
+    origFn.recoilStep, origFn.kickStep, origFn.kickShot, origFn.setWeapon, origFn.spreadStep = nil, nil, nil, nil, nil
 end
 
 task.spawn(function()
@@ -355,8 +357,22 @@ task.spawn(function()
     else
         gun.err = tostring(res)
     end
-    print("[SA-v36.4.0] GunFeel patch:", gun.err, gun.on)
+    print("[SA-v36.4.1] GunFeel patch:", gun.err, gun.on)
 end)
+
+-- Re-assert the overrides every frame right before RRCombat (Camera+1), so they
+-- stay active even if another script touches GunFeel or the spread profile.
+local function guardGunPatches()
+    if not gun.gf or not gun.on then return end
+    if gun.gf.recoilStep ~= stubRecoilStep then gun.gf.recoilStep = stubRecoilStep end
+    if gun.gf.kickStep ~= stubKickStep then gun.gf.kickStep = stubKickStep end
+    if gun.gf.kickShot ~= stubKickShot then gun.gf.kickShot = stubKickShot end
+    if origFn.spreadStep and gun.gf.spreadStep ~= origFn.spreadStep then
+        gun.gf.spreadStep = origFn.spreadStep
+    end
+    pcall(patchSpreadProfile)
+end
+RunSrv:BindToRenderStep("SA_V36_GUN", Enum.RenderPriority.Camera.Value + 0.97, guardGunPatches)
 
 local function snapToTarget(t)
     local cam = getCam(); if not cam then return end
@@ -416,7 +432,7 @@ local okCAS = pcall(function()
         return Enum.ContextActionResult.Pass
     end, false, 3000, Enum.UserInputType.MouseButton1, Enum.UserInputType.Touch)
 end)
-print("[SA-v36.4.0] CAS:", okCAS)
+print("[SA-v36.4.1] CAS:", okCAS)
 
 -- ============================================================
 -- BUTTONS
@@ -440,6 +456,7 @@ local function shutdown()
     pcall(restoreGunPatches)
     pcall(restoreCamera)
     pcall(function() CAS:UnbindAction("SA_V36_SNAP") end)
+    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_GUN") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE1") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE2") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_POST1") end)
@@ -452,7 +469,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
-    print("[SA-v36.4.0] closed")
+    print("[SA-v36.4.1] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
@@ -513,14 +530,19 @@ track(RunSrv.RenderStepped:Connect(function()
     local now = os.clock()
     if now - lastT > 0.15 then
         lastT = now
+        local spTxt = "-"
+        if gun.gf and type(gun.gf.spread) == "function" then
+            local ok, v = pcall(gun.gf.spread)
+            if ok and type(v) == "number" then spTxt = string.format("%.1f", v * 1000) end
+        end
         toastText.Text = string.format(
-            "v36.4.0 | snaps:%d cas:%d | hits:%d head:%d kill:%d (%s) | AR/AS:%s | LMB:%s | Target:%s | %s",
+            "v36.4.1 | snaps:%d cas:%d | hits:%d head:%d kill:%d (%s) | AR/AS:%s sp:%s | LMB:%s | Target:%s | %s",
             stats.snaps, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
-            gun.on and "ON" or (gun.gf and "OFF" or gun.err),
+            gun.on and "ON" or (gun.gf and "OFF" or gun.err), spTxt,
             tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end
 end))
 
-print("[SA-v36.4.0] READY. v36.2.1 silent + anti-recoil + anti-spread. X or J = full close.")
+print("[SA-v36.4.1] READY. v36.2.1 silent + anti-recoil + anti-spread. X or J = full close.")

@@ -1,7 +1,7 @@
 -- ============================================================
--- Silent Aim v36.4.1 — v36.2.1 + anti-recoil + anti-spread (GunFeel override)
+-- Silent Aim v37.0.0 — aimbot-style camera freeze on the head
 -- ============================================================
-print("[SA-v36.4.1] ==== LOAD ====")
+print("[SA-v37.0.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -26,7 +26,7 @@ local CFG = {
     fov      = 300,
     distance = 1000,
     part     = "Head",
-    -- Hold aim (RMB) while the silent runs: the game then uses its aim spread
+    -- Hold aim (RMB) while the script runs: the game then uses its aim spread
     -- (about 0.003-0.007 rad) instead of the wide hip spread (0.02-0.05 rad).
     holdAim  = true,
 }
@@ -103,7 +103,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -170, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "SA-v36.4.1 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "SA-v37.0.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 11; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -134,12 +134,10 @@ local function track(c) conns[#conns + 1] = c; return c end
 -- INPUT
 -- ============================================================
 local lmbHeld = false
-local lastClickAt = 0
 track(UIS.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
        or input.UserInputType == Enum.UserInputType.Touch then
         lmbHeld = true
-        lastClickAt = os.clock()
     end
 end))
 track(UIS.InputEnded:Connect(function(input)
@@ -168,6 +166,13 @@ local function isVisible(fromPos, targetPart)
     if targetPart.Parent then filter[#filter + 1] = targetPart.Parent end
     params.FilterDescendantsInstances = filter
     return WS:Raycast(fromPos, targetPart.Position - fromPos, params) == nil
+end
+
+local function getHitHead(char)
+    -- RRHitHead is the real head hitbox part (0.7 x 0.8 x 0.7).
+    local h = char:FindFirstChild("RRHitHead", true)
+    if h and h:IsA("BasePart") then return h end
+    return nil
 end
 
 local function getTargetPart(char)
@@ -210,6 +215,9 @@ local function getHeadPosition(char)
 end
 
 local function getAimPos(char, part)
+    -- Center of the head hitbox = the spot the game raycasts against.
+    local hitHead = getHitHead(char)
+    if hitHead then return hitHead.Position end
     return getHeadPosition(char) or part.Position
 end
 
@@ -247,11 +255,27 @@ local function getClosestTarget()
     return best
 end
 
+local function playerAlive()
+    local char = plr.Character
+    if not char then return false end
+    if char:GetAttribute("RRState") == "Dead" then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
 -- ============================================================
--- UNIFIED SNAP STATE
+-- CAMERA LOCK (aimbot style: the view stays on the target's head)
 -- ============================================================
-local snapState = { active = false, savedCF = nil }
-local stats     = { snaps = 0, cas = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
+-- The game calls fire(true) right inside its own InputBegan handler on the
+-- LMB press - before any render step. For auto weapons fire() is called again
+-- inside RRCombat (Camera+1), right after the recoil rotation was applied.
+-- So the camera must already point at the head BEFORE the click and stay
+-- there every frame:
+--   Camera+0.5 / +0.9 : lock after the default Roblox camera update
+--   Camera+1.5        : lock again after RRCombat (this undoes its recoil
+--                       rotation, so the next InputBegan shot is exact too)
+-- Nothing is restored at the end of the frame: the camera stays on the head.
+local stats = { locks = 0, cas = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
 
 -- Hit feedback: listen to the same Combat remote the game uses (no hooks).
 local RS = game:GetService("ReplicatedStorage")
@@ -270,169 +294,45 @@ else
     stats.lastHit = "no remote"
 end
 
--- ============================================================
--- ANTI-RECOIL + ANTI-SPREAD (override on the GunFeel module)
--- ============================================================
--- CombatClient calls GunFeel.recoilStep / kickStep / spreadStep through the
--- module table every frame, and that table is writable. So:
---   recoilStep -> 0      no camera kick, the shot stays on the crosshair
---   kickStep   -> 0, 0   no FOV kick and no camera roll
---   spread     -> all profile pairs set to {0, 0}, so computeShot adds 0
---                 random spread (t3.value is clamped into the pair range)
-local gun = { gf = nil, on = false, err = "wait" }
-local origFn = { recoilStep = nil, kickStep = nil, kickShot = nil, setWeapon = nil, spreadStep = nil }
-local spreadSaved = setmetatable({}, { __mode = "k" })
-
-local function stubRecoilStep() return Vector2.zero end
-local function stubKickStep() return 0, 0 end
-local function stubKickShot() end
-
-local SPREAD_KEYS = { "ss", "ms", "mc", "sc", "air", "aim" }
-
-local function patchSpreadProfile()
-    if not gun.gf then return end
-    local ok, rr = pcall(gun.gf.data)
-    if not (ok and type(rr) == "table" and type(rr.spread) == "table") then return end
-    local sp = rr.spread
-    for _, k in ipairs(SPREAD_KEYS) do
-        local pair = sp[k]
-        if type(pair) == "table" then
-            if spreadSaved[pair] == nil then spreadSaved[pair] = { pair[1], pair[2] } end
-            pair[1] = 0
-            pair[2] = 0
-        end
-    end
-end
-
-local function restoreSpreadProfile()
-    for pair, v in pairs(spreadSaved) do
-        pcall(function() pair[1] = v[1]; pair[2] = v[2] end)
-        spreadSaved[pair] = nil
-    end
-end
-
-local function applyGunPatches()
-    if not gun.gf then return false end
-    if not origFn.setWeapon and type(gun.gf.setWeapon) == "function" then
-        origFn.setWeapon = gun.gf.setWeapon
-        gun.gf.setWeapon = function(w)
-            local ok, err = pcall(origFn.setWeapon, w)
-            if gun.on then pcall(patchSpreadProfile) end
-            if not ok then error(err) end
-        end
-    end
-    if not origFn.recoilStep then origFn.recoilStep = gun.gf.recoilStep end
-    if not origFn.kickStep then origFn.kickStep = gun.gf.kickStep end
-    if not origFn.kickShot then origFn.kickShot = gun.gf.kickShot end
-    if not origFn.spreadStep then origFn.spreadStep = gun.gf.spreadStep end
-    gun.gf.recoilStep = stubRecoilStep
-    gun.gf.kickStep   = stubKickStep
-    gun.gf.kickShot   = stubKickShot
-    gun.on = true
-    pcall(patchSpreadProfile)
-    return gun.gf.recoilStep == stubRecoilStep
-end
-
-local function restoreGunPatches()
-    gun.on = false
-    if not gun.gf then return end
-    pcall(restoreSpreadProfile)
-    if origFn.recoilStep then pcall(function() gun.gf.recoilStep = origFn.recoilStep end) end
-    if origFn.kickStep then pcall(function() gun.gf.kickStep = origFn.kickStep end) end
-    if origFn.kickShot then pcall(function() gun.gf.kickShot = origFn.kickShot end) end
-    if origFn.spreadStep then pcall(function() gun.gf.spreadStep = origFn.spreadStep end) end
-    if origFn.setWeapon then pcall(function() gun.gf.setWeapon = origFn.setWeapon end) end
-    origFn.recoilStep, origFn.kickStep, origFn.kickShot, origFn.setWeapon, origFn.spreadStep = nil, nil, nil, nil, nil
-end
-
-task.spawn(function()
-    local ok, res = pcall(function()
-        local rw = game:GetService("ReplicatedStorage"):WaitForChild("RobRushWeapons", 30)
-        return require(rw:WaitForChild("GunFeel", 10))
-    end)
-    if ok and type(res) == "table" then
-        gun.gf = res
-        gun.err = "ok"
-        if CFG.enabled then applyGunPatches() end
-    else
-        gun.err = tostring(res)
-    end
-    print("[SA-v36.4.1] GunFeel patch:", gun.err, gun.on)
-end)
-
--- Re-assert the overrides every frame right before RRCombat (Camera+1), so they
--- stay active even if another script touches GunFeel or the spread profile.
-local function guardGunPatches()
-    if not gun.gf or not gun.on then return end
-    if gun.gf.recoilStep ~= stubRecoilStep then gun.gf.recoilStep = stubRecoilStep end
-    if gun.gf.kickStep ~= stubKickStep then gun.gf.kickStep = stubKickStep end
-    if gun.gf.kickShot ~= stubKickShot then gun.gf.kickShot = stubKickShot end
-    if origFn.spreadStep and gun.gf.spreadStep ~= origFn.spreadStep then
-        gun.gf.spreadStep = origFn.spreadStep
-    end
-    pcall(patchSpreadProfile)
-end
-RunSrv:BindToRenderStep("SA_V36_GUN", Enum.RenderPriority.Camera.Value + 0.97, guardGunPatches)
-
-local function snapToTarget(t)
+local function lockCamera(t)
     local cam = getCam(); if not cam then return end
-    if not snapState.active then
-        snapState.savedCF = cam.CFrame
-        snapState.active  = true
-    end
-    cam.CFrame = CFrame.new(snapState.savedCF.Position, t.aimPos)
+    local pos = cam.CFrame.Position
+    local d = t.aimPos - pos
+    if d.Magnitude < 1 then return end
+    cam.CFrame = CFrame.new(pos, t.aimPos)
 end
 
-local function restoreCamera()
-    local cam = getCam(); if not cam then return end
-    if snapState.active and snapState.savedCF then
-        cam.CFrame = snapState.savedCF
-    end
-    snapState.active  = false
-    snapState.savedCF = nil
-end
-
--- ============================================================
--- RENDER-STEP SNAP
--- ============================================================
--- Keep the snap alive for a short window after each click, so taps fired
--- on the next frame still read the aimed camera.
-local function snapWanted()
-    return lmbHeld or (os.clock() - lastClickAt) < 0.12
-end
-
-local function snapFn()
-    if not CFG.enabled or not snapWanted() then return end
+local function lockFn()
+    if not CFG.enabled or not playerAlive() then return end
     local t = getClosestTarget(); if not t then return end
-    snapToTarget(t)
-    stats.snaps  = stats.snaps + 1
+    lockCamera(t)
+    stats.locks  = stats.locks + 1
     stats.target = t.char.Name
 end
 
-RunSrv:BindToRenderStep("SA_V36_PRE1", Enum.RenderPriority.Camera.Value + 0.5, snapFn)
-RunSrv:BindToRenderStep("SA_V36_PRE2", Enum.RenderPriority.Camera.Value + 0.9, snapFn)
-RunSrv:BindToRenderStep("SA_V36_POST1", Enum.RenderPriority.Last.Value - 2, restoreCamera)
-RunSrv:BindToRenderStep("SA_V36_POST2", Enum.RenderPriority.Last.Value - 1, restoreCamera)
+RunSrv:BindToRenderStep("SA_LOCK1", Enum.RenderPriority.Camera.Value + 0.5, lockFn)
+RunSrv:BindToRenderStep("SA_LOCK2", Enum.RenderPriority.Camera.Value + 0.9, lockFn)
+RunSrv:BindToRenderStep("SA_LOCK3", Enum.RenderPriority.Camera.Value + 1.5, lockFn)
 
 setAimHold(CFG.enabled)
 
 -- ============================================================
--- CAS (семи-авто)
+-- CAS (re-lock at the exact input moment)
 -- ============================================================
 local okCAS = pcall(function()
     CAS:BindActionAtPriority("SA_V36_SNAP", function(_, inputState)
         if inputState ~= Enum.UserInputState.Begin then
             return Enum.ContextActionResult.Pass
         end
-        if not CFG.enabled then return Enum.ContextActionResult.Pass end
+        if not CFG.enabled or not playerAlive() then return Enum.ContextActionResult.Pass end
         local t = getClosestTarget(); if not t then return Enum.ContextActionResult.Pass end
-        snapToTarget(t)
+        lockCamera(t)
         stats.cas    = stats.cas + 1
         stats.target = t.char.Name
         return Enum.ContextActionResult.Pass
     end, false, 3000, Enum.UserInputType.MouseButton1, Enum.UserInputType.Touch)
 end)
-print("[SA-v36.4.1] CAS:", okCAS)
+print("[SA-v37.0.0] CAS:", okCAS)
 
 -- ============================================================
 -- BUTTONS
@@ -440,7 +340,6 @@ print("[SA-v36.4.1] CAS:", okCAS)
 toggleBtn.MouseButton1Click:Connect(function()
     CFG.enabled = not CFG.enabled
     setAimHold(CFG.enabled)
-    if CFG.enabled then pcall(applyGunPatches) else pcall(restoreGunPatches) end
     toggleBtn.Text = CFG.enabled and "ON" or "OFF"
     toggleBtn.BackgroundColor3 = CFG.enabled
         and Color3.fromRGB(28, 60, 30) or Color3.fromRGB(60, 28, 28)
@@ -448,19 +347,15 @@ toggleBtn.MouseButton1Click:Connect(function()
         and Color3.fromRGB(160, 255, 160) or Color3.fromRGB(255, 160, 160)
 end)
 
--- Full close: removes camera snap, CAS action, render steps, all events and the GUI.
+-- Full close: removes camera lock, CAS action, render steps, all events and the GUI.
 local function shutdown()
     if not gui then return end
     CFG.enabled = false
     pcall(setAimHold, false)
-    pcall(restoreGunPatches)
-    pcall(restoreCamera)
     pcall(function() CAS:UnbindAction("SA_V36_SNAP") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_GUN") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE1") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE2") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_POST1") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_POST2") end)
+    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK1") end)
+    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK2") end)
+    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK3") end)
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
@@ -469,7 +364,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
-    print("[SA-v36.4.1] closed")
+    print("[SA-v37.0.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
@@ -530,19 +425,13 @@ track(RunSrv.RenderStepped:Connect(function()
     local now = os.clock()
     if now - lastT > 0.15 then
         lastT = now
-        local spTxt = "-"
-        if gun.gf and type(gun.gf.spread) == "function" then
-            local ok, v = pcall(gun.gf.spread)
-            if ok and type(v) == "number" then spTxt = string.format("%.1f", v * 1000) end
-        end
         toastText.Text = string.format(
-            "v36.4.1 | snaps:%d cas:%d | hits:%d head:%d kill:%d (%s) | AR/AS:%s sp:%s | LMB:%s | Target:%s | %s",
-            stats.snaps, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
-            gun.on and "ON" or (gun.gf and "OFF" or gun.err), spTxt,
+            "v37.0.0 | lock:%d cas:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
+            stats.locks, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
             tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end
 end))
 
-print("[SA-v36.4.1] READY. v36.2.1 silent + anti-recoil + anti-spread. X or J = full close.")
+print("[SA-v37.0.0] READY. Camera freeze on the target's head. X or J = full close.")

@@ -1,7 +1,7 @@
 -- ============================================================
--- Silent Aim v38.0.0 — real silent aim (camera is NOT moved)
+-- Silent Aim v38.1.0 — real silent aim (camera is NOT moved)
 -- ============================================================
-print("[SA-v38.0.0] ==== LOAD ====")
+print("[SA-v38.1.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -102,7 +102,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -170, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "SA-v38.0.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "SA-v38.1.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 11; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -274,8 +274,9 @@ end
 -- computeShot: the game still sees CurrentCamera.CFrame for the player, but
 -- the pellet is computed from a CFrame aimed at the target's head. The view,
 -- the crosshair and the mouse stay where the player points them.
-local stats = { shots = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
-local gun = { gf = nil, on = false, err = "wait", orig = nil, wrapped = nil }
+local stats = { calls = 0, shots = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
+-- patches: list of { tbl, orig, name } for every gun module table we wrapped.
+local gun = { patches = {}, on = false, err = "wait", wrapped = nil, count = 0 }
 
 -- Hit feedback: listen to the same Combat remote the game uses (no hooks).
 local RS = game:GetService("ReplicatedStorage")
@@ -296,46 +297,82 @@ end
 
 -- Wrapper around GunFeel.computeShot. Args are exactly what CombatClient
 -- passes: (weaponCfg, pos, crouch, camCFrame, aimed, filter).
-local function wrappedComputeShot(wcfg, pos, crouch, camCF, aimed, filter)
-    local orig = gun.orig
-    if not orig then return nil end
-    if gun.on and CFG.enabled and playerAlive() then
-        local okT, t = pcall(getClosestTarget)
-        if okT and t and camCF then
-            local from = camCF.Position
-            local d = t.aimPos - from
-            if d.Magnitude > 1 then
-                stats.shots  = stats.shots + 1
-                stats.target = t.char.Name
-                return orig(wcfg, pos, crouch, CFrame.lookAt(from, t.aimPos), aimed, filter)
+-- One wrapper per module table: it keeps that table's original computeShot.
+local function makeWrapper(orig)
+    return function(wcfg, pos, crouch, camCF, aimed, filter)
+        stats.calls = stats.calls + 1
+        if gun.on and CFG.enabled and playerAlive() then
+            local okT, t = pcall(getClosestTarget)
+            if okT and t and camCF then
+                local from = camCF.Position
+                local d = t.aimPos - from
+                if d.Magnitude > 1 then
+                    stats.shots  = stats.shots + 1
+                    stats.target = t.char.Name
+                    return orig(wcfg, pos, crouch, CFrame.lookAt(from, t.aimPos), aimed, filter)
+                end
             end
         end
+        return orig(wcfg, pos, crouch, camCF, aimed, filter)
     end
-    return orig(wcfg, pos, crouch, camCF, aimed, filter)
+end
+
+local function wrapTable(tbl, label)
+    if type(tbl) ~= "table" or type(tbl.computeShot) ~= "function" then return false end
+    for _, p in ipairs(gun.patches) do
+        if p.tbl == tbl then
+            if tbl.computeShot ~= p.wrapper then tbl.computeShot = p.wrapper end
+            return true
+        end
+    end
+    local orig = tbl.computeShot
+    local w = makeWrapper(orig)
+    gun.patches[#gun.patches + 1] = { tbl = tbl, orig = orig, wrapper = w, name = label }
+    tbl.computeShot = w
+    return true
 end
 
 local function applySilent()
-    if gun.gf and gun.orig and gun.gf.computeShot ~= gun.wrapped then
-        gun.gf.computeShot = gun.wrapped
+    for _, p in ipairs(gun.patches) do
+        if p.tbl.computeShot ~= p.wrapper then p.tbl.computeShot = p.wrapper end
     end
 end
 
 task.spawn(function()
-    local ok, res = pcall(function()
-        local rw = game:GetService("ReplicatedStorage"):WaitForChild("RobRushWeapons", 30)
-        return require(rw:WaitForChild("GunFeel", 10))
+    local RS2 = game:GetService("ReplicatedStorage")
+    local ok, rw = pcall(function()
+        return RS2:WaitForChild("RobRushWeapons", 30)
     end)
-    if ok and type(res) == "table" and type(res.computeShot) == "function" then
-        gun.gf = res
-        gun.orig = res.computeShot
-        gun.wrapped = wrappedComputeShot
+    if not ok or not rw then
+        gun.err = "no folder"
+        print("[SA-v38.1.0] silent patch:", gun.err, gun.on)
+        return
+    end
+    -- 1) the GunFeel module itself, wherever a copy exists in the game
+    local found = {}
+    for _, d in ipairs(game:GetDescendants()) do
+        if d:IsA("ModuleScript") and d.Name == "GunFeel" then found[#found + 1] = d end
+    end
+    -- 2) every module in RobRushWeapons with computeShot + castPellet
+    for _, d in ipairs(rw:GetChildren()) do
+        if d:IsA("ModuleScript") and d.Name ~= "GunFeel" then found[#found + 1] = d end
+    end
+    for _, m in ipairs(found) do
+        local okR, res = pcall(require, m)
+        if okR and type(res) == "table" then
+            if wrapTable(res, m:GetFullName()) then
+                gun.count = gun.count + 1
+            end
+        end
+    end
+    if gun.count > 0 then
         gun.err = "ok"
-        applySilent()
         gun.on = true
     else
-        gun.err = tostring(res)
+        gun.err = "no computeShot"
     end
-    print("[SA-v38.0.0] silent patch:", gun.err, gun.on)
+    print("[SA-v38.1.0] silent patch:", gun.err, gun.on, "tables:", gun.count)
+    for _, p in ipairs(gun.patches) do print("[SA-v38.1.0]   patched:", p.name) end
 end)
 
 setAimHold(CFG.enabled)
@@ -359,8 +396,8 @@ local function shutdown()
     CFG.enabled = false
     pcall(setAimHold, false)
     gun.on = false
-    if gun.gf and gun.orig and gun.gf.computeShot == gun.wrapped then
-        pcall(function() gun.gf.computeShot = gun.orig end)
+    for _, p in ipairs(gun.patches) do
+        if p.tbl.computeShot == p.wrapper then p.tbl.computeShot = p.orig end
     end
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
@@ -370,7 +407,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
-    print("[SA-v38.0.0] closed")
+    print("[SA-v38.1.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
@@ -385,7 +422,7 @@ end))
 local lastT = 0
 track(RunSrv.RenderStepped:Connect(function()
     if not gui or not gui.Parent then return end
-    if gun.on and gun.gf and gun.gf.computeShot ~= gun.wrapped then applySilent() end
+    if gun.on then applySilent() end
     local cam = getCam(); if not cam then return end
     local vp = cam.ViewportSize
     local center = Vector2.new(vp.X / 2, vp.Y / 2)
@@ -433,12 +470,12 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.15 then
         lastT = now
         toastText.Text = string.format(
-            "v38.0.0 | silent:%s shots:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
-            gun.err, stats.shots, stats.hits, stats.heads, stats.kills, stats.lastHit,
+            "v38.1.0 | silent:%s tbl:%d calls:%d shots:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
+            gun.err, gun.count, stats.calls, stats.shots, stats.hits, stats.heads, stats.kills, stats.lastHit,
             tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end
 end))
 
-print("[SA-v38.0.0] READY. Silent aim: camera stays on the player's view. X or J = full close.")
+print("[SA-v38.1.0] READY. Silent aim: camera stays on the player's view. X or J = full close.")

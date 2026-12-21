@@ -7,16 +7,56 @@ local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
 local CAS     = game:GetService("ContextActionService")
 local RunSrv  = game:GetService("RunService")
+local VIM     = game:GetService("VirtualInputManager")
 local WS      = workspace
 local plr     = Players.LocalPlayer
 local pg      = plr:WaitForChild("PlayerGui")
+
+-- Close a previous copy if it is still open.
+local prevEnv = getgenv and getgenv() or nil
+if prevEnv and type(prevEnv.__zenSilentV36Close) == "function" then
+    pcall(prevEnv.__zenSilentV36Close)
+end
+for _, old in ipairs(pg:GetChildren()) do
+    if old.Name == "SA_V36" then pcall(function() old:Destroy() end) end
+end
 
 local CFG = {
     enabled  = true,
     fov      = 300,
     distance = 1000,
     part     = "Head",
+    -- Hold aim (RMB) while the silent runs: the game then uses its aim spread
+    -- (about 0.003-0.007 rad) instead of the wide hip spread (0.02-0.05 rad).
+    holdAim  = true,
 }
+
+-- ============================================================
+-- AIM HOLD (reduces the game's random bullet spread)
+-- ============================================================
+local rmbDown = false
+local function sendRmb(isDown)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    pcall(function()
+        VIM:SendMouseButtonEvent(vp.X * 0.5, vp.Y * 0.5, 1, isDown, game, 0)
+    end)
+end
+local function setAimHold(on)
+    if not CFG.holdAim then return end
+    if on and not rmbDown then
+        rmbDown = true
+        sendRmb(true)
+    elseif not on and rmbDown then
+        rmbDown = false
+        sendRmb(false)
+        -- Toggle-aim mode needs one more press to leave the aim state.
+        task.delay(0.05, function()
+            sendRmb(true)
+            task.delay(0.05, function() sendRmb(false) end)
+        end)
+    end
+end
 
 -- ============================================================
 -- UI
@@ -211,7 +251,24 @@ end
 -- UNIFIED SNAP STATE
 -- ============================================================
 local snapState = { active = false, savedCF = nil }
-local stats     = { snaps = 0, cas = 0, target = "-", air = false }
+local stats     = { snaps = 0, cas = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
+
+-- Hit feedback: listen to the same Combat remote the game uses (no hooks).
+local RS = game:GetService("ReplicatedStorage")
+local weapons = RS:FindFirstChild("RobRushWeapons")
+local combatRemote = weapons and weapons:FindFirstChild("Combat")
+if combatRemote and combatRemote:IsA("RemoteEvent") then
+    track(combatRemote.OnClientEvent:Connect(function(action, victim, dmg, pos, part, shooter, a6, a7, a8)
+        if action == "hit" and shooter == plr then
+            stats.hits = stats.hits + 1
+            stats.lastHit = tostring(part) .. ":" .. tostring(dmg)
+            if part == "head" then stats.heads = stats.heads + 1 end
+            if a8 == true then stats.kills = stats.kills + 1 end
+        end
+    end))
+else
+    stats.lastHit = "no remote"
+end
 
 local function snapToTarget(t)
     local cam = getCam(); if not cam then return end
@@ -253,6 +310,8 @@ RunSrv:BindToRenderStep("SA_V36_PRE2", Enum.RenderPriority.Camera.Value + 0.9, s
 RunSrv:BindToRenderStep("SA_V36_POST1", Enum.RenderPriority.Last.Value - 2, restoreCamera)
 RunSrv:BindToRenderStep("SA_V36_POST2", Enum.RenderPriority.Last.Value - 1, restoreCamera)
 
+setAimHold(CFG.enabled)
+
 -- ============================================================
 -- CAS (семи-авто)
 -- ============================================================
@@ -276,6 +335,7 @@ print("[SA-v36.2.1] CAS:", okCAS)
 -- ============================================================
 toggleBtn.MouseButton1Click:Connect(function()
     CFG.enabled = not CFG.enabled
+    setAimHold(CFG.enabled)
     toggleBtn.Text = CFG.enabled and "ON" or "OFF"
     toggleBtn.BackgroundColor3 = CFG.enabled
         and Color3.fromRGB(28, 60, 30) or Color3.fromRGB(60, 28, 28)
@@ -287,6 +347,7 @@ end)
 local function shutdown()
     if not gui then return end
     CFG.enabled = false
+    pcall(setAimHold, false)
     pcall(restoreCamera)
     pcall(function() CAS:UnbindAction("SA_V36_SNAP") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE1") end)
@@ -300,9 +361,11 @@ local function shutdown()
     local g = gui
     gui = nil
     pcall(function() g:Destroy() end)
+    if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
     print("[SA-v36.2.1] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
+if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
 track(UIS.InputBegan:Connect(function(input, gp)
     if gp or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
     if input.KeyCode == Enum.KeyCode.J then shutdown() end
@@ -361,9 +424,9 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.15 then
         lastT = now
         toastText.Text = string.format(
-            "v36.2.1 | snaps:%d cas:%d | LMB:%s | AIR:%s | FOV:%d | Target:%s | %s",
-            stats.snaps, stats.cas, tostring(lmbHeld), tostring(air),
-            CFG.fov, stats.target,
+            "v36.2.1 | snaps:%d cas:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
+            stats.snaps, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
+            tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end

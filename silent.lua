@@ -27,6 +27,13 @@ local stats = {
     target = "-", nc = "off", err = "-", lastRem = "-", lastRay = "-",
 }
 
+local unloaded = false
+local conns = {}
+local function track(c)
+    table.insert(conns, c)
+    return c
+end
+
 local function methodOn(name)
     return CFG.method == "All" or CFG.method == name
 end
@@ -367,6 +374,14 @@ local function removeNamecall()
     stats.nc = "off"
 end
 
+local function restoreGunFeelHook()
+    local env = getgenv and getgenv() or nil
+    local reg = env and env.__zenSilentHook
+    if type(reg) == "table" and type(reg.restore) == "function" then pcall(reg.restore) end
+    if env then env.__zenSilentHook = nil end
+    hooked = false
+end
+
 -- The namecall hook slows every method call in the game, so keep it only
 -- for the short window while firing.
 local function syncNamecall()
@@ -387,6 +402,32 @@ local function snapTick()
 end
 RunSrv:BindToRenderStep("ZenSilentSnap", Enum.RenderPriority.Camera.Value + 0.99, snapTick)
 RunSrv:BindToRenderStep("ZenSilentSnapBack", Enum.RenderPriority.Camera.Value + 1.05, restoreCamera)
+
+-- ===== Full unload: removes hooks, GUI, render steps and all connections =====
+local gui, lbl, loopThread
+local function unloadAll()
+    if unloaded then return end
+    unloaded = true
+    CFG.enabled = false
+    CFG.autoShoot = false
+    lmbHeld = false
+    pcall(removeNamecall)
+    pcall(restoreGunFeelHook)
+    pcall(restoreCamera)
+    pcall(function() RunSrv:UnbindFromRenderStep("ZenSilentSnap") end)
+    pcall(function() RunSrv:UnbindFromRenderStep("ZenSilentSnapBack") end)
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    if gui then pcall(function() gui:Destroy() end) end
+    gui, lbl = nil, nil
+    local env = getgenv and getgenv() or nil
+    if env and env.__zenSilentUnload == unloadAll then env.__zenSilentUnload = nil end
+end
+local env0 = getgenv and getgenv() or nil
+if env0 then
+    if type(env0.__zenSilentUnload) == "function" then pcall(env0.__zenSilentUnload) end
+    env0.__zenSilentUnload = unloadAll
+end
 
 -- ===== Auto-shoot =====
 local function canLocalFire()
@@ -423,8 +464,8 @@ local function fireClick()
     end)
     return ok
 end
-RunSrv.RenderStepped:Connect(function()
-    if not CFG.enabled or not CFG.autoShoot then return end
+track(RunSrv.RenderStepped:Connect(function()
+    if unloaded or not CFG.enabled or not CFG.autoShoot then return end
     local now = os.clock()
     if now - lastClick < 0.12 then return end
     if not canLocalFire() then return end
@@ -433,10 +474,11 @@ RunSrv.RenderStepped:Connect(function()
     if not findTarget(cam.CFrame.Position, CFG.distance) then return end
     lastClick = now
     pcall(fireClick)
-end)
+end))
 
 -- ===== Input =====
-UIS.InputBegan:Connect(function(input, gp)
+track(UIS.InputBegan:Connect(function(input, gp)
+    if unloaded then return end
     local t = input.UserInputType
     if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
         lmbHeld = true
@@ -458,32 +500,32 @@ UIS.InputBegan:Connect(function(input, gp)
         CFG.autoShoot = not CFG.autoShoot
         print("[ZenSilent] autoShoot =", CFG.autoShoot)
     elseif k == Enum.KeyCode.J then
-        CFG.enabled = false
-        CFG.autoShoot = false
-        removeNamecall()
-        pcall(restoreCamera)
+        unloadAll()
+        print("[ZenSilent] unloaded")
+        return
     elseif k == Enum.KeyCode.LeftBracket then
         CFG.fov = math.max(40, CFG.fov - 50)
     elseif k == Enum.KeyCode.RightBracket then
         CFG.fov = math.min(1000, CFG.fov + 50)
     end
-end)
-UIS.InputEnded:Connect(function(input)
+end))
+track(UIS.InputEnded:Connect(function(input)
+    if unloaded then return end
     local t = input.UserInputType
     if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
         lmbHeld = false
         lastFireInput = os.clock()
         pcall(restoreCamera)
     end
-end)
+end))
 
 -- ===== Status panel + periodic console log =====
-local gui = Instance.new("ScreenGui")
+gui = Instance.new("ScreenGui")
 gui.Name = "ZenithSilentTestGui"
 gui.IgnoreGuiInset = true
 gui.ResetOnSpawn = false
 gui.Parent = plr:WaitForChild("PlayerGui")
-local lbl = Instance.new("TextLabel")
+lbl = Instance.new("TextLabel")
 lbl.Size = UDim2.fromOffset(560, 74)
 lbl.Position = UDim2.fromOffset(10, 10)
 lbl.BackgroundColor3 = Color3.fromRGB(10, 6, 20)
@@ -497,9 +539,10 @@ lbl.TextYAlignment = Enum.TextYAlignment.Top
 lbl.Text = "Silent test loading"
 lbl.Parent = gui
 
-task.spawn(function()
-    while true do
+loopThread = task.spawn(function()
+    while not unloaded do
         task.wait(0.25)
+        if unloaded then break end
         pcall(tryHookGunFeel)
         local txt = "Silent: " .. (CFG.enabled and "ON" or "OFF")
             .. " [" .. CFG.method .. "] fov " .. CFG.fov
@@ -513,4 +556,4 @@ task.spawn(function()
         stats.lastRay = "-"
     end
 end)
-print("[ZenSilent] loaded. F = ON/OFF, G = method, H = auto-shoot, [ ] = FOV")
+print("[ZenSilent] loaded. F = ON/OFF, G = method, H = auto-shoot, J = full close, [ ] = FOV")

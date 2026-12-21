@@ -1,10 +1,14 @@
 -- ============================================================
--- Anti-Recoil v1.1.0 — Rob Rush (override on GunFeel module)
--- No camera recoil + no bullet spread: every bullet flies along the
--- camera forward vector, so all shots land in one point.
+-- Anti-Recoil v1.2.0 — Rob Rush
+-- 1) Camera anchor (like AntiRecoil_ZERO): while LMB is held the camera
+--    rotation is glued to the CFrame from the moment the trigger was pressed.
+--    The recoil never moves the view. Pay-off: mouse look is locked while firing.
+-- 2) GunFeel patches (if the module is reachable):
+--    recoilStep -> 0, kickShot -> no-op, kickStep -> 0,0
+--    computeShot -> spread 0, all pellets = camera LookVector (all bullets one point).
 -- Keys: F = ON/OFF   J = full close
 -- ============================================================
-print("[AR-v1.1.0] ==== LOAD ====")
+print("[AR-v1.2.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -21,7 +25,7 @@ for _, old in ipairs(pg:GetChildren()) do
     if old.Name == "AR_UI" then pcall(function() old:Destroy() end) end
 end
 
-local CFG = { enabled = true }
+local CFG = { enabled = true, fireButton = Enum.UserInputType.MouseButton1 }
 
 -- ============================================================
 -- UI
@@ -31,14 +35,14 @@ gui.Name = "AR_UI"; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
 gui.DisplayOrder = 9999; gui.Parent = pg
 
 local toast = Instance.new("Frame")
-toast.Size = UDim2.fromOffset(780, 40); toast.Position = UDim2.new(0.5, -390, 0, 20)
+toast.Size = UDim2.fromOffset(880, 40); toast.Position = UDim2.new(0.5, -440, 0, 20)
 toast.BackgroundColor3 = Color3.fromRGB(15, 18, 30); toast.BackgroundTransparency = 0.06
 toast.BorderSizePixel = 0; toast.Parent = gui
 Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -110, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.1.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.2.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 10; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -63,22 +67,53 @@ local conns = {}
 local function track(c) conns[#conns + 1] = c; return c end
 
 -- ============================================================
--- PATCHES on the GunFeel module table
+-- CAMERA ANCHOR (works without touching any game module)
 -- ============================================================
--- CombatClient calls these through the module table (hooks are unavailable,
--- the table is writable):
---   recoilStep(rot, dt) -> Vector2    camera kick, the game rotates the camera
---   kickShot()                        starts the FOV / roll kick
---   kickStep(dt)        -> fov, roll  FOV kick and camera roll per frame
---   computeShot(cfg, pos, crouch, camCF, aimed, filter) -> shot table
---                                     builds pellet directions with spread
--- While ON:
---   recoilStep -> Vector2.zero        no camera kick
---   kickShot   -> nothing             no kick starts
---   kickStep   -> 0, 0                no FOV kick, no roll
---   computeShot-> spread = 0, dir = camera LookVector, all pellets = that dir
---                so every bullet flies to the crosshair point.
-local stats = { rc = 0, ks = 0, step = 0, shots = 0, found = 0, scanned = 0, errs = 0 }
+local fire = { held = false, anchor = nil }
+local stats = { cam = 0, rc = 0, ks = 0, step = 0, shots = 0, found = 0, scanned = 0, errs = 0 }
+
+local function setAnchor()
+    local cam = workspace.CurrentCamera
+    if cam and not fire.anchor then
+        fire.anchor = cam.CFrame.Rotation
+    end
+end
+
+track(UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.UserInputType == CFG.fireButton then
+        fire.held = true
+        setAnchor()
+    end
+end))
+
+track(UIS.InputEnded:Connect(function(input, gp)
+    if input.UserInputType == CFG.fireButton then
+        fire.held = false
+        fire.anchor = nil
+    end
+end))
+
+track(RunSrv:BindToRenderStep("AR_CameraAnchor", Enum.RenderPriority.Last.Value, function()
+    if not gui then
+        pcall(function() RunSrv:UnbindFromRenderStep("AR_CameraAnchor") end)
+        return
+    end
+    if not CFG.enabled then return end
+    if fire.held or UIS:IsMouseButtonPressed(CFG.fireButton) then
+        setAnchor()
+        local cam = workspace.CurrentCamera
+        if cam and fire.anchor then
+            -- Keep the real camera position (zoom), freeze only the rotation.
+            cam.CFrame = CFrame.new(cam.CFrame.Position) * fire.anchor
+            stats.cam = stats.cam + 1
+        end
+    end
+end))
+
+-- ============================================================
+-- PATCHES on the GunFeel module table (bonus: kills spread too)
+-- ============================================================
 local gun = { patches = {}, byTbl = {}, on = false, err = "wait" }
 
 local function makeStubs(p)
@@ -145,7 +180,7 @@ local function wrapTable(tbl, label)
     gun.patches[#gun.patches + 1] = p
     gun.on = true
     gun.err = "ok"
-    print("[AR-v1.1.0] patched:", label)
+    print("[AR-v1.2.0] patched:", label)
     return true
 end
 
@@ -171,7 +206,7 @@ task.spawn(function()
     local ok, rw = pcall(function() return RS:WaitForChild("RobRushWeapons", 30) end)
     if not ok or not rw then
         gun.err = "no folder"
-        print("[AR-v1.1.0] anti-recoil:", gun.err)
+        print("[AR-v1.2.0] anti-recoil:", gun.err)
         return
     end
     local found, seen = {}, {}
@@ -194,13 +229,13 @@ task.spawn(function()
             stats.scanned = stats.scanned + 1
             if stats.scanned >= stats.found and #gun.patches == 0 then
                 gun.err = "no match"
-                print("[AR-v1.1.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
+                print("[AR-v1.2.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
             end
         end)
     end
     if #found == 0 then
         gun.err = "no modules"
-        print("[AR-v1.1.0] anti-recoil:", gun.err)
+        print("[AR-v1.2.0] anti-recoil:", gun.err)
     end
 end)
 
@@ -232,6 +267,7 @@ local function shutdown()
     if not gui then return end
     CFG.enabled = false
     restorePatches()
+    pcall(function() RunSrv:UnbindFromRenderStep("AR_CameraAnchor") end)
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
@@ -240,7 +276,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenAntiRecoilClose == shutdown then prevEnv.__zenAntiRecoilClose = nil end
-    print("[AR-v1.1.0] closed")
+    print("[AR-v1.2.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenAntiRecoilClose = shutdown end
@@ -265,13 +301,13 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.5 then
         lastT = now
         toastText.Text = string.format(
-            "v1.1.0 | anti-recoil:%s tbl:%d scan:%d/%d | recoil:%d kick:%d step:%d shot:%d | %s",
+            "v1.2.0 | anti-recoil:%s tbl:%d scan:%d/%d | cam:%d recoil:%d step:%d shot:%d | %s",
             gun.err, #gun.patches, stats.scanned, stats.found,
-            stats.rc, stats.ks, stats.step, stats.shots,
+            stats.cam, stats.rc, stats.step, stats.shots,
             CFG.enabled and "ON" or "OFF"
         )
-        print("[AR-v1.1.0] " .. toastText.Text)
+        print("[AR-v1.2.0] " .. toastText.Text)
     end
 end))
 
-print("[AR-v1.1.0] READY. Anti-recoil + no spread. F = ON/OFF, X or J = full close.")
+print("[AR-v1.2.0] READY. Camera anchor + no spread. F = ON/OFF, X or J = full close.")

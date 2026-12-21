@@ -1,14 +1,15 @@
 -- ============================================================
--- Anti-Recoil v1.2.0 — Rob Rush
--- 1) Camera anchor (like AntiRecoil_ZERO): while LMB is held the camera
---    rotation is glued to the CFrame from the moment the trigger was pressed.
---    The recoil never moves the view. Pay-off: mouse look is locked while firing.
+-- Anti-Recoil v1.3.0 — Rob Rush
+-- 1) Camera anchor: while LMB is held the camera rotation is taken from the
+--    moment the trigger was pressed plus the mouse movement you make yourself.
+--    Recoil can not move the view, and you can still aim while firing.
+--    Mouse pixels -> radians factor is self-calibrated while you are not firing.
 -- 2) GunFeel patches (if the module is reachable):
 --    recoilStep -> 0, kickShot -> no-op, kickStep -> 0,0
 --    computeShot -> spread 0, all pellets = camera LookVector (all bullets one point).
 -- Keys: F = ON/OFF   J = full close
 -- ============================================================
-print("[AR-v1.2.0] ==== LOAD ====")
+print("[AR-v1.3.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -42,7 +43,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -110, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.2.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.3.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 10; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -67,15 +68,34 @@ local conns = {}
 local function track(c) conns[#conns + 1] = c; return c end
 
 -- ============================================================
--- CAMERA ANCHOR (works without touching any game module)
+-- CAMERA ANCHOR WITH FREE AIM (works without touching any game module)
 -- ============================================================
-local fire = { held = false, anchor = nil }
+-- While firing: camera rotation = anchor(at trigger press) + own mouse movement.
+-- The game's recoil rotation is dropped. Factor pixels -> radians is measured
+-- while not firing: game yaw/pitch change per mouse pixel.
+local fire = { held = false, anchor = nil, yaw = 0, pitch = 0, basePitch = 0 }
+local cal  = { yaw = 0.0045, pitch = 0.0045, n = 0 }
+local prevAng = { yaw = nil, pitch = nil }
+local mouseAcc = Vector2.zero
 local stats = { cam = 0, rc = 0, ks = 0, step = 0, shots = 0, found = 0, scanned = 0, errs = 0 }
+
+local function anglesOf(cf)
+    local l = cf.LookVector
+    return math.atan2(-l.X, -l.Z), math.asin(math.clamp(l.Y, -1, 1))
+end
+
+local function wrapPi(a)
+    return (a + math.pi) % (2 * math.pi) - math.pi
+end
 
 local function setAnchor()
     local cam = workspace.CurrentCamera
     if cam and not fire.anchor then
         fire.anchor = cam.CFrame.Rotation
+        fire.yaw = 0
+        fire.pitch = 0
+        local _, bp = anglesOf(cam.CFrame)
+        fire.basePitch = bp
     end
 end
 
@@ -94,21 +114,68 @@ track(UIS.InputEnded:Connect(function(input, gp)
     end
 end))
 
+track(UIS.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        mouseAcc += Vector2.new(input.Delta.X, input.Delta.Y)
+    end
+end))
+
 track(RunSrv:BindToRenderStep("AR_CameraAnchor", Enum.RenderPriority.Last.Value, function()
     if not gui then
         pcall(function() RunSrv:UnbindFromRenderStep("AR_CameraAnchor") end)
         return
     end
-    if not CFG.enabled then return end
-    if fire.held or UIS:IsMouseButtonPressed(CFG.fireButton) then
+    if not CFG.enabled then prevAng.yaw = nil; return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    -- Mouse delta this frame (fallback to InputChanged accumulator).
+    local gd = UIS:GetMouseDelta()
+    local delta = (gd.X ~= 0 or gd.Y ~= 0) and gd or mouseAcc
+    mouseAcc = Vector2.zero
+
+    local yaw, pitch = anglesOf(cam.CFrame)
+    local firing = fire.held or UIS:IsMouseButtonPressed(CFG.fireButton)
+
+    if not firing then
+        -- Self-calibration: how many radians the game camera turns per mouse pixel.
+        if prevAng.yaw then
+            local dYaw = wrapPi(yaw - prevAng.yaw)
+            local dPitch = pitch - prevAng.pitch
+            if math.abs(delta.X) >= 1 then
+                local k = dYaw / delta.X
+                if math.abs(k) > 0.0005 and math.abs(k) < 0.03 then
+                    cal.yaw += (k - cal.yaw) * 0.15
+                    cal.n = cal.n + 1
+                end
+            end
+            if math.abs(delta.Y) >= 1 then
+                local k = dPitch / delta.Y
+                if math.abs(k) > 0.0005 and math.abs(k) < 0.03 then
+                    cal.pitch += (k - cal.pitch) * 0.15
+                end
+            end
+        end
+        -- Drop the anchor as soon as the trigger is released.
+        fire.anchor = nil
+    else
         setAnchor()
-        local cam = workspace.CurrentCamera
-        if cam and fire.anchor then
-            -- Keep the real camera position (zoom), freeze only the rotation.
-            cam.CFrame = CFrame.new(cam.CFrame.Position) * fire.anchor
+        if fire.anchor then
+            -- Own aim movement while firing.
+            if delta.X ~= 0 or delta.Y ~= 0 then
+                fire.yaw = fire.yaw + delta.X * cal.yaw
+                local lo = -1.35 - fire.basePitch
+                local hi = 1.35 - fire.basePitch
+                fire.pitch = math.clamp(fire.pitch + delta.Y * cal.pitch, lo, hi)
+            end
+            local rot = fire.anchor * CFrame.fromEulerAnglesYXZ(fire.pitch, fire.yaw, 0)
+            -- Keep the real camera position (zoom), replace only the rotation.
+            cam.CFrame = CFrame.new(cam.CFrame.Position) * rot
             stats.cam = stats.cam + 1
         end
     end
+    prevAng.yaw = yaw
+    prevAng.pitch = pitch
 end))
 
 -- ============================================================
@@ -180,7 +247,7 @@ local function wrapTable(tbl, label)
     gun.patches[#gun.patches + 1] = p
     gun.on = true
     gun.err = "ok"
-    print("[AR-v1.2.0] patched:", label)
+    print("[AR-v1.3.0] patched:", label)
     return true
 end
 
@@ -206,7 +273,7 @@ task.spawn(function()
     local ok, rw = pcall(function() return RS:WaitForChild("RobRushWeapons", 30) end)
     if not ok or not rw then
         gun.err = "no folder"
-        print("[AR-v1.2.0] anti-recoil:", gun.err)
+        print("[AR-v1.3.0] anti-recoil:", gun.err)
         return
     end
     local found, seen = {}, {}
@@ -229,13 +296,13 @@ task.spawn(function()
             stats.scanned = stats.scanned + 1
             if stats.scanned >= stats.found and #gun.patches == 0 then
                 gun.err = "no match"
-                print("[AR-v1.2.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
+                print("[AR-v1.3.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
             end
         end)
     end
     if #found == 0 then
         gun.err = "no modules"
-        print("[AR-v1.2.0] anti-recoil:", gun.err)
+        print("[AR-v1.3.0] anti-recoil:", gun.err)
     end
 end)
 
@@ -276,7 +343,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenAntiRecoilClose == shutdown then prevEnv.__zenAntiRecoilClose = nil end
-    print("[AR-v1.2.0] closed")
+    print("[AR-v1.3.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenAntiRecoilClose = shutdown end
@@ -301,13 +368,13 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.5 then
         lastT = now
         toastText.Text = string.format(
-            "v1.2.0 | anti-recoil:%s tbl:%d scan:%d/%d | cam:%d recoil:%d step:%d shot:%d | %s",
+            "v1.3.0 | anti-recoil:%s tbl:%d scan:%d/%d | cam:%d recoil:%d step:%d shot:%d kmul:%.4f cal:%d | %s",
             gun.err, #gun.patches, stats.scanned, stats.found,
             stats.cam, stats.rc, stats.step, stats.shots,
-            CFG.enabled and "ON" or "OFF"
+            cal.yaw, cal.n, CFG.enabled and "ON" or "OFF"
         )
-        print("[AR-v1.2.0] " .. toastText.Text)
+        print("[AR-v1.3.0] " .. toastText.Text)
     end
 end))
 
-print("[AR-v1.2.0] READY. Camera anchor + no spread. F = ON/OFF, X or J = full close.")
+print("[AR-v1.3.0] READY. Camera anchor with free aim + no spread. F = ON/OFF, X or J = full close.")

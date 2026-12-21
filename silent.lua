@@ -94,10 +94,12 @@ local function track(c) conns[#conns + 1] = c; return c end
 -- INPUT
 -- ============================================================
 local lmbHeld = false
+local lastClickAt = 0
 track(UIS.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
        or input.UserInputType == Enum.UserInputType.Touch then
         lmbHeld = true
+        lastClickAt = os.clock()
     end
 end))
 track(UIS.InputEnded:Connect(function(input)
@@ -232,8 +234,14 @@ end
 -- ============================================================
 -- RENDER-STEP SNAP
 -- ============================================================
+-- Keep the snap alive for a short window after each click, so taps fired
+-- on the next frame still read the aimed camera.
+local function snapWanted()
+    return lmbHeld or (os.clock() - lastClickAt) < 0.12
+end
+
 local function snapFn()
-    if not CFG.enabled or not lmbHeld then return end
+    if not CFG.enabled or not snapWanted() then return end
     local t = getClosestTarget(); if not t then return end
     snapToTarget(t)
     stats.snaps  = stats.snaps + 1

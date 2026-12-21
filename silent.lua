@@ -1,7 +1,7 @@
 -- ============================================================
--- Silent Aim v36.3.0 — camera snap + anti-recoil + hold aim
+-- Silent Aim v36.2.2 — v36.2.1 + anti-recoil
 -- ============================================================
-print("[SA-v36.3.0] ==== LOAD ====")
+print("[SA-v36.2.2] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -28,10 +28,7 @@ local CFG = {
     part     = "Head",
     -- Hold aim (RMB) while the silent runs: the game then uses its aim spread
     -- (about 0.003-0.007 rad) instead of the wide hip spread (0.02-0.05 rad).
-    -- This is the anti-spread part: the random spread stays at the aimed minimum.
     holdAim  = true,
-    -- Anti-recoil: pre-rotate the snap by the recoil the game will add after it.
-    antiRecoil = true,
 }
 
 -- ============================================================
@@ -106,7 +103,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -170, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "SA-v36.3.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "SA-v36.2.2 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 11; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -173,16 +170,7 @@ local function isVisible(fromPos, targetPart)
     return WS:Raycast(fromPos, targetPart.Position - fromPos, params) == nil
 end
 
-local function getHitHead(char)
-    -- RRHitHead is the real head hitbox part (0.7 x 0.8 x 0.7).
-    local h = char:FindFirstChild("RRHitHead", true)
-    if h and h:IsA("BasePart") then return h end
-    return nil
-end
-
 local function getTargetPart(char)
-    local hitHead = getHitHead(char)
-    if hitHead then return hitHead end
     local head = char:FindFirstChild(CFG.part) or char:FindFirstChild("Head")
     if head then
         if head:IsA("BasePart") then return head end
@@ -222,8 +210,6 @@ local function getHeadPosition(char)
 end
 
 local function getAimPos(char, part)
-    local hitHead = getHitHead(char)
-    if hitHead then return hitHead.Position end
     return getHeadPosition(char) or part.Position
 end
 
@@ -262,11 +248,20 @@ local function getClosestTarget()
 end
 
 -- ============================================================
--- UNIFIED SNAP STATE + ANTI-RECOIL
+-- UNIFIED SNAP STATE
 -- ============================================================
-local snapState = { active = false, savedCF = nil, yawT = 0, pitchT = 0 }
+local snapState = { active = false, savedCF = nil }
 local stats     = { snaps = 0, cas = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-",
-                    recY = 0, recP = 0, errY = 0, errP = 0, evt = "-" }
+                    recY = 0, recP = 0 }
+
+-- Anti-recoil. RRCombat (Camera+1) turns the camera by the recoil delta R
+-- AFTER our snap (Camera+0.5/+0.9), right before it fires. We measure R each
+-- frame while snapping (camera at Camera+0.98 vs Camera+1.5) and pre-rotate
+-- the next snap by R, so "snap + recoil" still points at the target.
+local rec = {
+    comp = Vector2.zero, lastR = Vector2.zero, prevR = Vector2.zero,
+    preYaw = 0, prePitch = 0, hasPre = false,
+}
 
 -- Hit feedback: listen to the same Combat remote the game uses (no hooks).
 local RS = game:GetService("ReplicatedStorage")
@@ -274,8 +269,7 @@ local weapons = RS:FindFirstChild("RobRushWeapons")
 local combatRemote = weapons and weapons:FindFirstChild("Combat")
 if combatRemote and combatRemote:IsA("RemoteEvent") then
     track(combatRemote.OnClientEvent:Connect(function(action, victim, dmg, pos, part, shooter, a6, a7, a8)
-        stats.evt = tostring(action)
-        if action == "hit" and (shooter == plr or shooter == plr.Character) then
+        if action == "hit" and shooter == plr then
             stats.hits = stats.hits + 1
             stats.lastHit = tostring(part) .. ":" .. tostring(dmg)
             if part == "head" then stats.heads = stats.heads + 1 end
@@ -286,48 +280,20 @@ else
     stats.lastHit = "no remote"
 end
 
-local function yawPitchOf(look)
-    return math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -1, 1))
-end
-
-local function wrapAngle(a)
-    return (a + math.pi) % (2 * math.pi) - math.pi
-end
-
--- The game (RRCombat, Camera+1) turns the camera by the recoil delta R AFTER our
--- snap (Camera+0.5/+0.9), right before it fires. We measure R every frame from
--- the camera rotation between Camera+0.95 and Camera+1.5, then pre-rotate the
--- next snap by the predicted R, so "snap + game recoil" lands on the target.
-local rec = {
-    comp = Vector2.zero,   -- rotation added to the snap: (yaw, pitch) in rad
-    lastR = Vector2.zero,  -- measured recoil delta of the last frame
-    prevR = Vector2.zero,
-    preYaw = 0, prePitch = 0, hasPre = false,
-}
-
-local function predictRecoil()
-    if not CFG.antiRecoil then return Vector2.zero end
-    local x = rec.lastR.X + (rec.lastR.X - rec.prevR.X)
-    local y = rec.lastR.Y + (rec.lastR.Y - rec.prevR.Y)
-    return Vector2.new(math.clamp(x, -0.25, 0.25), math.clamp(y, -0.25, 0.25))
-end
-
 local function snapToTarget(t)
     local cam = getCam(); if not cam then return end
     if not snapState.active then
         snapState.savedCF = cam.CFrame
         snapState.active  = true
-        rec.comp = predictRecoil()
+        rec.comp  = Vector2.zero
+        rec.lastR = Vector2.zero
+        rec.prevR = Vector2.zero
     end
-    local pos = snapState.savedCF.Position
-    local d = t.aimPos - pos
-    if d.Magnitude < 1e-4 then return end
-    local yawT   = math.atan2(-d.X, -d.Z)
-    local pitchT = math.asin(math.clamp(d.Unit.Y, -1, 1))
-    snapState.yawT, snapState.pitchT = yawT, pitchT
-    local cy = yawT + rec.comp.X
-    local cp = math.clamp(pitchT + rec.comp.Y, -1.39, 1.39)
-    cam.CFrame = CFrame.new(pos) * CFrame.Angles(0, cy, 0) * CFrame.Angles(cp, 0, 0)
+    local base = CFrame.new(snapState.savedCF.Position, t.aimPos)
+    if rec.comp.X ~= 0 or rec.comp.Y ~= 0 then
+        base = CFrame.Angles(0, rec.comp.X, 0) * base * CFrame.Angles(rec.comp.Y, 0, 0)
+    end
+    cam.CFrame = base
 end
 
 local function restoreCamera()
@@ -348,49 +314,47 @@ local function snapWanted()
     return lmbHeld or (os.clock() - lastClickAt) < 0.12
 end
 
-local function snapEarly()
+local function snapFn()
     if not CFG.enabled or not snapWanted() then return end
     local t = getClosestTarget(); if not t then return end
-    local cam = getCam(); if not cam then return end
-    -- The default camera has already set cam.CFrame this frame (Camera priority):
-    -- keep it as the snap base and as the camera to restore later.
-    snapState.savedCF = cam.CFrame
     snapToTarget(t)
     stats.snaps  = stats.snaps + 1
     stats.target = t.char.Name
 end
 
-local function snapLate()
-    if not CFG.enabled or not snapWanted() or not snapState.active then return end
-    local t = getClosestTarget(); if not t then return end
-    snapToTarget(t)
-    stats.target = t.char.Name
+local function yawPitchOf(look)
+    return math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -1, 1))
+end
+
+local function wrapAngle(a)
+    return (a + math.pi) % (2 * math.pi) - math.pi
 end
 
 local function preMeasure()
+    if not snapState.active then rec.hasPre = false; return end
     local cam = getCam(); if not cam then rec.hasPre = false; return end
     rec.preYaw, rec.prePitch = yawPitchOf(cam.CFrame.LookVector)
     rec.hasPre = true
 end
 
 local function measureRecoil()
-    local cam = getCam(); if not cam or not rec.hasPre then return end
+    if not snapState.active or not rec.hasPre then return end
+    local cam = getCam(); if not cam then return end
     local y, p = yawPitchOf(cam.CFrame.LookVector)
     -- Game rotation between our snap and the shot: yaw -= R.x, pitch -= R.y.
     local R = Vector2.new(-wrapAngle(y - rec.preYaw), -(p - rec.prePitch))
+    if math.abs(R.X) > 0.3 or math.abs(R.Y) > 0.3 then rec.hasPre = false; return end
     rec.prevR = rec.lastR
     rec.lastR = R
-    if snapState.active then
-        rec.comp = predictRecoil()
-        stats.recY, stats.recP = rec.comp.X, rec.comp.Y
-        stats.errY = wrapAngle(y - snapState.yawT)
-        stats.errP = p - snapState.pitchT
-    end
+    local cx = R.X + (R.X - rec.prevR.X)
+    local cy = R.Y + (R.Y - rec.prevR.Y)
+    rec.comp = Vector2.new(math.clamp(cx, -0.08, 0.08), math.clamp(cy, -0.08, 0.08))
+    stats.recY, stats.recP = rec.comp.X, rec.comp.Y
 end
 
-RunSrv:BindToRenderStep("SA_V36_PRE1", Enum.RenderPriority.Camera.Value + 0.5, snapEarly)
-RunSrv:BindToRenderStep("SA_V36_PRE2", Enum.RenderPriority.Camera.Value + 0.9, snapLate)
-RunSrv:BindToRenderStep("SA_V36_PRE3", Enum.RenderPriority.Camera.Value + 0.95, preMeasure)
+RunSrv:BindToRenderStep("SA_V36_PRE1", Enum.RenderPriority.Camera.Value + 0.5, snapFn)
+RunSrv:BindToRenderStep("SA_V36_PRE2", Enum.RenderPriority.Camera.Value + 0.9, snapFn)
+RunSrv:BindToRenderStep("SA_V36_PRE3", Enum.RenderPriority.Camera.Value + 0.98, preMeasure)
 RunSrv:BindToRenderStep("SA_V36_REC",  Enum.RenderPriority.Camera.Value + 1.5, measureRecoil)
 RunSrv:BindToRenderStep("SA_V36_POST1", Enum.RenderPriority.Last.Value - 2, restoreCamera)
 RunSrv:BindToRenderStep("SA_V36_POST2", Enum.RenderPriority.Last.Value - 1, restoreCamera)
@@ -413,7 +377,7 @@ local okCAS = pcall(function()
         return Enum.ContextActionResult.Pass
     end, false, 3000, Enum.UserInputType.MouseButton1, Enum.UserInputType.Touch)
 end)
-print("[SA-v36.3.0] CAS:", okCAS)
+print("[SA-v36.2.2] CAS:", okCAS)
 
 -- ============================================================
 -- BUTTONS
@@ -449,7 +413,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
-    print("[SA-v36.3.0] closed")
+    print("[SA-v36.2.2] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
@@ -511,13 +475,13 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.15 then
         lastT = now
         toastText.Text = string.format(
-            "v36.3.0 | snap:%d cas:%d | hit:%d h:%d k:%d | rec:%.1f/%.1f mrad | LMB:%s | T:%s | %s",
-            stats.snaps, stats.cas, stats.hits, stats.heads, stats.kills,
+            "v36.2.2 | snaps:%d cas:%d | hits:%d head:%d kill:%d (%s) | rec:%.1f/%.1f mrad | LMB:%s | Target:%s | %s",
+            stats.snaps, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
             stats.recY * 1000, stats.recP * 1000,
-            lmbHeld and "1" or "0", stats.target,
+            tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end
 end))
 
-print("[SA-v36.3.0] READY. Camera snap + anti-recoil + hold aim. X or J = full close.")
+print("[SA-v36.2.2] READY. v36.2.1 + anti-recoil. X or J = full close.")

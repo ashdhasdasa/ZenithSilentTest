@@ -1,11 +1,12 @@
 -- ============================================================
--- Silent Aim v36.6.0 — hit-accurate, no camera drift, no screen jerk
+-- Silent Aim v36.6.1 — hit-accurate, no camera drift, no screen jerk
 -- Base: v36.5.2 (all headshots, camera stayed put)
--- + anti-recoil screen lock (only the screen part): while firing, the
---   camera rotation and FOV are held at the values from the trigger press,
---   so recoil roll and the FOV kick can not jerk the screen.
+-- + anti-recoil screen lock (only the screen part): every frame the real
+--   view is saved at Camera+0.5 (after mouse look, before game recoil at
+--   Camera+1); at Last-2 the camera is put back to that view (rotation,
+--   FOV), so snap, recoil roll and FOV kick are never rendered.
 -- ============================================================
-local CURRENT_VERSION = "36.6.0"
+local CURRENT_VERSION = "36.6.1"
 print("[SA-v" .. CURRENT_VERSION .. "] ==== LOAD ====")
 
 local Players = game:GetService("Players")
@@ -274,80 +275,73 @@ end
 -- PER-FRAME SILENT SNAP + ANTI-RECOIL SCREEN LOCK
 -- ============================================================
 local frameSnap = {
-    savedCF     = nil,
-    savedFov    = nil,
-    active      = false,
-    snappedTo   = nil,
-    seriesStart = false,
+    baseCF  = nil,    -- camera as the game left it this frame, before recoil
+    baseFov = nil,
+    saved   = false,  -- base saved for this frame
+    snapped = false,  -- camera was pointed at a target this frame
 }
 
 local function snapWanted()
     return lmbHeld or (os.clock() - lastClickAt) < CFG.fireWindow
 end
 
-local function beginSeries(cam)
-    if not frameSnap.seriesStart then
-        frameSnap.savedCF     = cam.CFrame
-        frameSnap.savedFov    = cam.FieldOfView
-        frameSnap.seriesStart = true
-    end
+local function saveBase(cam, force)
+    if frameSnap.saved and not force then return end
+    frameSnap.baseCF  = cam.CFrame
+    frameSnap.baseFov = cam.FieldOfView
+    frameSnap.saved   = true
 end
 
-local function preSnap()
-    if not CFG.enabled then return end
-    if not snapWanted() then
-        frameSnap.seriesStart = false
-        return
-    end
+local function pointAt(cam, t)
+    cam.CFrame = CFrame.new(cam.CFrame.Position, t.aimPos)
+    frameSnap.snapped = true
+end
 
+-- Camera-1: before the game camera module updates (kept from v36.5.2)
+local function preEarly()
+    if not CFG.enabled or not snapWanted() then return end
     local cam = getCam(); if not cam then return end
+    saveBase(cam, false)
     local t = getClosestTarget(); if not t then return end
+    pointAt(cam, t)
+end
 
-    beginSeries(cam)
-
-    local pos = cam.CFrame.Position
-    cam.CFrame = CFrame.new(pos, t.aimPos)
-
-    frameSnap.snappedTo = t.aimPos
+-- Camera+0.5: after mouse look, before game recoil/FOV kick (Camera+1)
+local function preLate()
+    if not CFG.enabled or not snapWanted() then return end
+    local cam = getCam(); if not cam then return end
+    saveBase(cam, true)   -- freshest real view of this frame
+    local t = getClosestTarget(); if not t then return end
+    pointAt(cam, t)
     stats.snaps  = stats.snaps + 1
     stats.target = t.char.Name
 end
 
+-- Last-2: put the real view back, so neither the snap nor the recoil
+-- rotation/FOV kick of this frame is ever rendered.
 local function postSnap()
+    if not frameSnap.saved then return end
+    local base    = frameSnap.baseCF
+    local baseFov = frameSnap.baseFov
+    local snapped = frameSnap.snapped
+    frameSnap.saved   = false
+    frameSnap.snapped = false
+    frameSnap.baseCF  = nil
+    frameSnap.baseFov = nil
     local cam = getCam()
-    if not cam then
-        frameSnap.active    = false
-        frameSnap.savedCF   = nil
-        frameSnap.savedFov  = nil
-        frameSnap.snappedTo = nil
-        return
+    if not cam or not base then return end
+    if not (snapped or CFG.lockScreen) then return end
+    local cur = cam.CFrame
+    local savedRot = base - base.Position
+    cam.CFrame = CFrame.new(cur.Position) * savedRot
+    if CFG.lockScreen then
+        if baseFov then cam.FieldOfView = baseFov end
+        stats.lock = stats.lock + 1
     end
-
-    if frameSnap.active and frameSnap.savedCF then
-        if CFG.lockScreen then
-            -- Anti-recoil (screen only): the game turned the camera by recoil
-            -- and changed FOV at Camera+1. Put back the pre-fire rotation and
-            -- FOV, keep the real camera position so walking stays smooth.
-            local cur = cam.CFrame
-            local savedRot = frameSnap.savedCF - frameSnap.savedCF.Position
-            cam.CFrame = CFrame.new(cur.Position) * savedRot
-            if frameSnap.savedFov then
-                cam.FieldOfView = frameSnap.savedFov
-            end
-            stats.lock = stats.lock + 1
-        else
-            local cur = cam.CFrame
-            local savedRot = frameSnap.savedCF - frameSnap.savedCF.Position
-            cam.CFrame = CFrame.new(cur.Position) * savedRot
-        end
-    end
-
-    frameSnap.active    = false
-    frameSnap.snappedTo = nil
 end
 
-RunSrv:BindToRenderStep("SA_V36_PRE1",  Enum.RenderPriority.Camera.Value - 1,  preSnap)
-RunSrv:BindToRenderStep("SA_V36_PRE2",  Enum.RenderPriority.Camera.Value + 0.5, preSnap)
+RunSrv:BindToRenderStep("SA_V36_PRE1",  Enum.RenderPriority.Camera.Value - 1,  preEarly)
+RunSrv:BindToRenderStep("SA_V36_PRE2",  Enum.RenderPriority.Camera.Value + 0.5, preLate)
 RunSrv:BindToRenderStep("SA_V36_POST1", Enum.RenderPriority.Last.Value - 2,     postSnap)
 RunSrv:BindToRenderStep("SA_V36_POST2", Enum.RenderPriority.Last.Value - 1,     postSnap)
 
@@ -361,8 +355,6 @@ track(UIS.InputBegan:Connect(function(input)
        or input.UserInputType == Enum.UserInputType.Touch then
         lmbHeld = true
         lastClickAt = os.clock()
-        local cam = getCam()
-        if cam then beginSeries(cam) end
     end
 end))
 
@@ -370,9 +362,6 @@ track(UIS.InputEnded:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
        or input.UserInputType == Enum.UserInputType.Touch then
         lmbHeld = false
-        frameSnap.seriesStart = false
-        frameSnap.savedCF     = nil
-        frameSnap.savedFov    = nil
     end
 end))
 
@@ -389,10 +378,8 @@ local okCAS = pcall(function()
         local cam = getCam()
         local t = getClosestTarget()
         if cam and t then
-            beginSeries(cam)
-            frameSnap.active = true
-            cam.CFrame = CFrame.new(cam.CFrame.Position, t.aimPos)
-            frameSnap.snappedTo = t.aimPos
+            saveBase(cam, false)
+            pointAt(cam, t)
             stats.cas = stats.cas + 1
         end
         return Enum.ContextActionResult.Pass
@@ -422,11 +409,10 @@ local function shutdown()
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_PRE2") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_POST1") end)
     pcall(function() RunSrv:UnbindFromRenderStep("SA_V36_POST2") end)
-    frameSnap.active      = false
-    frameSnap.savedCF     = nil
-    frameSnap.savedFov    = nil
-    frameSnap.snappedTo   = nil
-    frameSnap.seriesStart = false
+    frameSnap.baseCF  = nil
+    frameSnap.baseFov = nil
+    frameSnap.saved   = false
+    frameSnap.snapped = false
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end

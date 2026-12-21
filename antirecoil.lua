@@ -1,8 +1,10 @@
 -- ============================================================
--- Anti-Recoil v1.0.0 — Rob Rush (override on GunFeel module)
+-- Anti-Recoil v1.1.0 — Rob Rush (override on GunFeel module)
+-- No camera recoil + no bullet spread: every bullet flies along the
+-- camera forward vector, so all shots land in one point.
 -- Keys: F = ON/OFF   J = full close
 -- ============================================================
-print("[AR-v1.0.0] ==== LOAD ====")
+print("[AR-v1.1.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -29,20 +31,20 @@ gui.Name = "AR_UI"; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
 gui.DisplayOrder = 9999; gui.Parent = pg
 
 local toast = Instance.new("Frame")
-toast.Size = UDim2.fromOffset(640, 38); toast.Position = UDim2.new(0.5, -320, 0, 20)
+toast.Size = UDim2.fromOffset(780, 40); toast.Position = UDim2.new(0.5, -390, 0, 20)
 toast.BackgroundColor3 = Color3.fromRGB(15, 18, 30); toast.BackgroundTransparency = 0.06
 toast.BorderSizePixel = 0; toast.Parent = gui
 Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -110, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.0.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.1.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
-toastText.TextSize = 11; toastText.TextWrapped = true
+toastText.TextSize = 10; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
 
 local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.fromOffset(30, 30); closeBtn.Position = UDim2.new(1, -38, 0, 4)
+closeBtn.Size = UDim2.fromOffset(30, 30); closeBtn.Position = UDim2.new(1, -38, 0, 5)
 closeBtn.BackgroundColor3 = Color3.fromRGB(40, 20, 26); closeBtn.BorderSizePixel = 0
 closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.fromRGB(255, 100, 100)
 closeBtn.Font = Enum.Font.GothamBold; closeBtn.TextSize = 14
@@ -50,7 +52,7 @@ closeBtn.AutoButtonColor = false; closeBtn.Parent = toast
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
 local toggleBtn = Instance.new("TextButton")
-toggleBtn.Size = UDim2.fromOffset(64, 30); toggleBtn.Position = UDim2.new(1, -104, 0, 4)
+toggleBtn.Size = UDim2.fromOffset(64, 30); toggleBtn.Position = UDim2.new(1, -104, 0, 5)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(28, 60, 30); toggleBtn.BorderSizePixel = 0
 toggleBtn.Text = "ON"; toggleBtn.TextColor3 = Color3.fromRGB(160, 255, 160)
 toggleBtn.Font = Enum.Font.GothamBold; toggleBtn.TextSize = 12
@@ -61,20 +63,23 @@ local conns = {}
 local function track(c) conns[#conns + 1] = c; return c end
 
 -- ============================================================
--- ANTI-RECOIL (override on the GunFeel module table)
+-- PATCHES on the GunFeel module table
 -- ============================================================
--- CombatClient calls these through the module table every frame (the table is
--- writable, hooks are not available):
---   GunFeel.recoilStep(rot, dt) -> Vector2  camera kick applied to the view
---   GunFeel.kickShot()                      starts the FOV / roll kick
---   GunFeel.kickStep(dt)        -> fov,roll FOV kick and camera roll per frame
--- While ON they are replaced with:
---   recoilStep -> Vector2.zero   the camera stays on the crosshair
---   kickShot   -> nothing        no kick starts
---   kickStep   -> 0, 0           no FOV kick, no roll
--- The spread is NOT touched.
-local stats = { rc = 0, ks = 0, step = 0, err = "wait" }
-local gun = { patches = {}, on = false }
+-- CombatClient calls these through the module table (hooks are unavailable,
+-- the table is writable):
+--   recoilStep(rot, dt) -> Vector2    camera kick, the game rotates the camera
+--   kickShot()                        starts the FOV / roll kick
+--   kickStep(dt)        -> fov, roll  FOV kick and camera roll per frame
+--   computeShot(cfg, pos, crouch, camCF, aimed, filter) -> shot table
+--                                     builds pellet directions with spread
+-- While ON:
+--   recoilStep -> Vector2.zero        no camera kick
+--   kickShot   -> nothing             no kick starts
+--   kickStep   -> 0, 0                no FOV kick, no roll
+--   computeShot-> spread = 0, dir = camera LookVector, all pellets = that dir
+--                so every bullet flies to the crosshair point.
+local stats = { rc = 0, ks = 0, step = 0, shots = 0, found = 0, scanned = 0, errs = 0 }
+local gun = { patches = {}, byTbl = {}, on = false, err = "wait" }
 
 local function makeStubs(p)
     p.wrapper = {}
@@ -105,23 +110,42 @@ local function makeStubs(p)
             return p.orig.kickStep(...)
         end
     end
+    if p.orig.computeShot then
+        p.wrapper.computeShot = function(wcfg, pos, crouch, camCF, aimed, filter)
+            local res = p.orig.computeShot(wcfg, pos, crouch, camCF, aimed, filter)
+            if gun.on and CFG.enabled and type(res) == "table" and camCF then
+                stats.shots = stats.shots + 1
+                local dir = camCF.LookVector
+                if typeof(dir) == "Vector3" and dir.Magnitude > 0.001 then
+                    res.dir = dir
+                    res.spreadX = 0
+                    res.spreadY = 0
+                    if type(res.pellets) == "table" then
+                        for i = 1, #res.pellets do res.pellets[i] = dir end
+                    end
+                end
+            end
+            return res
+        end
+    end
 end
 
 local function wrapTable(tbl, label)
-    if type(tbl) ~= "table" or type(tbl.recoilStep) ~= "function" then return false end
-    for _, p in ipairs(gun.patches) do
-        if p.tbl == tbl then return true end
+    if type(tbl) ~= "table" then return false end
+    if gun.byTbl[tbl] then return true end
+    local orig = {}
+    local any = false
+    for _, name in ipairs({ "recoilStep", "kickShot", "kickStep", "computeShot" }) do
+        if type(tbl[name]) == "function" then orig[name] = tbl[name]; any = true end
     end
-    local p = {
-        tbl = tbl, name = label,
-        orig = {
-            recoilStep = tbl.recoilStep,
-            kickShot = type(tbl.kickShot) == "function" and tbl.kickShot or nil,
-            kickStep = type(tbl.kickStep) == "function" and tbl.kickStep or nil,
-        },
-    }
+    if not any then return false end
+    local p = { tbl = tbl, name = label, orig = orig }
     makeStubs(p)
+    gun.byTbl[tbl] = p
     gun.patches[#gun.patches + 1] = p
+    gun.on = true
+    gun.err = "ok"
+    print("[AR-v1.1.0] patched:", label)
     return true
 end
 
@@ -146,8 +170,8 @@ task.spawn(function()
     local RS = game:GetService("ReplicatedStorage")
     local ok, rw = pcall(function() return RS:WaitForChild("RobRushWeapons", 30) end)
     if not ok or not rw then
-        stats.err = "no folder"
-        print("[AR-v1.0.0] anti-recoil patch:", stats.err, gun.on)
+        gun.err = "no folder"
+        print("[AR-v1.1.0] anti-recoil:", gun.err)
         return
     end
     local found, seen = {}, {}
@@ -155,25 +179,29 @@ task.spawn(function()
         if m and not seen[m] then seen[m] = true; found[#found + 1] = m end
     end
     for _, d in ipairs(game:GetDescendants()) do
-        if d:IsA("ModuleScript") and d.Name == "GunFeel" then add(d) end
+        if d:IsA("ModuleScript") and (d.Name == "GunFeel" or d.Name == "GunFeelClient") then add(d) end
     end
-    for _, d in ipairs(rw:GetDescendants()) do
+    for _, d in ipairs(rw:GetChildren()) do
         if d:IsA("ModuleScript") then add(d) end
     end
-    local count = 0
+    stats.found = #found
+    -- One thread per module: a module that yields on require can not block the rest.
     for _, m in ipairs(found) do
-        local okR, res = pcall(require, m)
-        if okR and wrapTable(res, m:GetFullName()) then count = count + 1 end
+        task.spawn(function()
+            local okR, res = pcall(require, m)
+            if not okR then stats.errs = stats.errs + 1 end
+            if okR then wrapTable(res, m:GetFullName()) end
+            stats.scanned = stats.scanned + 1
+            if stats.scanned >= stats.found and #gun.patches == 0 then
+                gun.err = "no match"
+                print("[AR-v1.1.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
+            end
+        end)
     end
-    if count > 0 then
-        stats.err = "ok"
-        gun.on = true
-        applyPatches()
-    else
-        stats.err = "no recoilStep"
+    if #found == 0 then
+        gun.err = "no modules"
+        print("[AR-v1.1.0] anti-recoil:", gun.err)
     end
-    print("[AR-v1.0.0] anti-recoil patch:", stats.err, gun.on, "tables:", count)
-    for _, p in ipairs(gun.patches) do print("[AR-v1.0.0]   patched:", p.name) end
 end)
 
 -- ============================================================
@@ -212,7 +240,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenAntiRecoilClose == shutdown then prevEnv.__zenAntiRecoilClose = nil end
-    print("[AR-v1.0.0] closed")
+    print("[AR-v1.1.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenAntiRecoilClose = shutdown end
@@ -227,21 +255,23 @@ track(UIS.InputBegan:Connect(function(input, gp)
 end))
 
 -- ============================================================
--- MAIN LOOP (keep the override in place + panel)
+-- MAIN LOOP (keep the override in place + panel + console)
 -- ============================================================
 local lastT = 0
 track(RunSrv.RenderStepped:Connect(function()
     if not gui or not gui.Parent then return end
-    if gun.on and CFG.enabled then applyPatches() end
+    if CFG.enabled then applyPatches() end
     local now = os.clock()
-    if now - lastT > 0.15 then
+    if now - lastT > 0.5 then
         lastT = now
         toastText.Text = string.format(
-            "v1.0.0 | anti-recoil:%s tbl:%d | recoil:%d kick:%d step:%d | %s",
-            stats.err, #gun.patches, stats.rc, stats.ks, stats.step,
+            "v1.1.0 | anti-recoil:%s tbl:%d scan:%d/%d | recoil:%d kick:%d step:%d shot:%d | %s",
+            gun.err, #gun.patches, stats.scanned, stats.found,
+            stats.rc, stats.ks, stats.step, stats.shots,
             CFG.enabled and "ON" or "OFF"
         )
+        print("[AR-v1.1.0] " .. toastText.Text)
     end
 end))
 
-print("[AR-v1.0.0] READY. Anti-recoil. F = ON/OFF, X or J = full close.")
+print("[AR-v1.1.0] READY. Anti-recoil + no spread. F = ON/OFF, X or J = full close.")

@@ -1,5 +1,5 @@
 -- ============================================================
--- Anti-Recoil v1.3.0 — Rob Rush
+-- Anti-Recoil v1.4.0 — Rob Rush
 -- 1) Camera anchor: while LMB is held the camera rotation is taken from the
 --    moment the trigger was pressed plus the mouse movement you make yourself.
 --    Recoil can not move the view, and you can still aim while firing.
@@ -9,7 +9,7 @@
 --    computeShot -> spread 0, all pellets = camera LookVector (all bullets one point).
 -- Keys: F = ON/OFF   J = full close
 -- ============================================================
-print("[AR-v1.3.0] ==== LOAD ====")
+print("[AR-v1.4.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -43,7 +43,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -110, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.3.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "AR-v1.4.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 10; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -223,7 +223,8 @@ local function makeStubs(p)
                     res.spreadX = 0
                     res.spreadY = 0
                     if type(res.pellets) == "table" then
-                        for i = 1, #res.pellets do res.pellets[i] = dir end
+                        -- pairs(): shot patterns may have non-contiguous keys, #pellets misses them.
+                        for k in pairs(res.pellets) do res.pellets[k] = dir end
                     end
                 end
             end
@@ -247,7 +248,7 @@ local function wrapTable(tbl, label)
     gun.patches[#gun.patches + 1] = p
     gun.on = true
     gun.err = "ok"
-    print("[AR-v1.3.0] patched:", label)
+    print("[AR-v1.4.0] patched:", label)
     return true
 end
 
@@ -273,7 +274,7 @@ task.spawn(function()
     local ok, rw = pcall(function() return RS:WaitForChild("RobRushWeapons", 30) end)
     if not ok or not rw then
         gun.err = "no folder"
-        print("[AR-v1.3.0] anti-recoil:", gun.err)
+        print("[AR-v1.4.0] anti-recoil:", gun.err)
         return
     end
     local found, seen = {}, {}
@@ -296,13 +297,13 @@ task.spawn(function()
             stats.scanned = stats.scanned + 1
             if stats.scanned >= stats.found and #gun.patches == 0 then
                 gun.err = "no match"
-                print("[AR-v1.3.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
+                print("[AR-v1.4.0] anti-recoil:", gun.err, "modules:", stats.found, "errors:", stats.errs)
             end
         end)
     end
     if #found == 0 then
         gun.err = "no modules"
-        print("[AR-v1.3.0] anti-recoil:", gun.err)
+        print("[AR-v1.4.0] anti-recoil:", gun.err)
     end
 end)
 
@@ -343,7 +344,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenAntiRecoilClose == shutdown then prevEnv.__zenAntiRecoilClose = nil end
-    print("[AR-v1.3.0] closed")
+    print("[AR-v1.4.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenAntiRecoilClose = shutdown end
@@ -368,13 +369,13 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.5 then
         lastT = now
         toastText.Text = string.format(
-            "v1.3.0 | anti-recoil:%s tbl:%d scan:%d/%d | cam:%d recoil:%d step:%d shot:%d kmul:%.4f cal:%d | %s",
+            "v1.4.0 | anti-recoil:%s tbl:%d scan:%d/%d | cam:%d recoil:%d step:%d shot:%d kmul:%.4f cal:%d | %s",
             gun.err, #gun.patches, stats.scanned, stats.found,
             stats.cam, stats.rc, stats.step, stats.shots,
             cal.yaw, cal.n, CFG.enabled and "ON" or "OFF"
         )
-        print("[AR-v1.3.0] " .. toastText.Text)
+        print("[AR-v1.4.0] " .. toastText.Text)
     end
 end))
 
-print("[AR-v1.3.0] READY. Camera anchor with free aim + no spread. F = ON/OFF, X or J = full close.")
+print("[AR-v1.4.0] READY. Camera anchor with free aim + no spread. F = ON/OFF, X or J = full close.")

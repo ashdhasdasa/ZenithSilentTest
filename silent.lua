@@ -1,11 +1,10 @@
 -- ============================================================
--- Silent Aim v37.0.0 — aimbot-style camera freeze on the head
+-- Silent Aim v38.0.0 — real silent aim (camera is NOT moved)
 -- ============================================================
-print("[SA-v37.0.0] ==== LOAD ====")
+print("[SA-v38.0.0] ==== LOAD ====")
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
-local CAS     = game:GetService("ContextActionService")
 local RunSrv  = game:GetService("RunService")
 local VIM     = game:GetService("VirtualInputManager")
 local WS      = workspace
@@ -103,7 +102,7 @@ Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
 
 local toastText = Instance.new("TextLabel")
 toastText.Size = UDim2.new(1, -170, 1, 0); toastText.Position = UDim2.fromOffset(10, 0)
-toastText.BackgroundTransparency = 1; toastText.Text = "SA-v37.0.0 init..."
+toastText.BackgroundTransparency = 1; toastText.Text = "SA-v38.0.0 init..."
 toastText.TextColor3 = Color3.fromRGB(223, 249, 107); toastText.Font = Enum.Font.GothamBold
 toastText.TextSize = 11; toastText.TextWrapped = true
 toastText.TextXAlignment = Enum.TextXAlignment.Left; toastText.Parent = toast
@@ -264,18 +263,19 @@ local function playerAlive()
 end
 
 -- ============================================================
--- CAMERA LOCK (aimbot style: the view stays on the target's head)
+-- SILENT AIM (the camera is never moved)
 -- ============================================================
--- The game calls fire(true) right inside its own InputBegan handler on the
--- LMB press - before any render step. For auto weapons fire() is called again
--- inside RRCombat (Camera+1), right after the recoil rotation was applied.
--- So the camera must already point at the head BEFORE the click and stay
--- there every frame:
---   Camera+0.5 / +0.9 : lock after the default Roblox camera update
---   Camera+1.5        : lock again after RRCombat (this undoes its recoil
---                       rotation, so the next InputBegan shot is exact too)
--- Nothing is restored at the end of the frame: the camera stays on the head.
-local stats = { locks = 0, cas = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
+-- CombatClient fires the shot synchronously on LMB press, so a camera snap
+-- after the click is too late. But the client raycasts the bullet itself:
+--   GunFeel.computeShot(cfg, pos, crouch, CurrentCamera.CFrame, aimed, filter)
+-- returns the pellet direction (from the camera CFrame), then castPellet does
+-- the workspace raycast and Combat:FireServer("shoot", origin, pos, hit) sends
+-- the hit part to the server. The GunFeel table is writable, so we wrap
+-- computeShot: the game still sees CurrentCamera.CFrame for the player, but
+-- the pellet is computed from a CFrame aimed at the target's head. The view,
+-- the crosshair and the mouse stay where the player points them.
+local stats = { shots = 0, target = "-", air = false, hits = 0, heads = 0, kills = 0, lastHit = "-" }
+local gun = { gf = nil, on = false, err = "wait", orig = nil, wrapped = nil }
 
 -- Hit feedback: listen to the same Combat remote the game uses (no hooks).
 local RS = game:GetService("ReplicatedStorage")
@@ -294,45 +294,51 @@ else
     stats.lastHit = "no remote"
 end
 
-local function lockCamera(t)
-    local cam = getCam(); if not cam then return end
-    local pos = cam.CFrame.Position
-    local d = t.aimPos - pos
-    if d.Magnitude < 1 then return end
-    cam.CFrame = CFrame.new(pos, t.aimPos)
+-- Wrapper around GunFeel.computeShot. Args are exactly what CombatClient
+-- passes: (weaponCfg, pos, crouch, camCFrame, aimed, filter).
+local function wrappedComputeShot(wcfg, pos, crouch, camCF, aimed, filter)
+    local orig = gun.orig
+    if not orig then return nil end
+    if gun.on and CFG.enabled and playerAlive() then
+        local okT, t = pcall(getClosestTarget)
+        if okT and t and camCF then
+            local from = camCF.Position
+            local d = t.aimPos - from
+            if d.Magnitude > 1 then
+                stats.shots  = stats.shots + 1
+                stats.target = t.char.Name
+                return orig(wcfg, pos, crouch, CFrame.lookAt(from, t.aimPos), aimed, filter)
+            end
+        end
+    end
+    return orig(wcfg, pos, crouch, camCF, aimed, filter)
 end
 
-local function lockFn()
-    if not CFG.enabled or not playerAlive() then return end
-    local t = getClosestTarget(); if not t then return end
-    lockCamera(t)
-    stats.locks  = stats.locks + 1
-    stats.target = t.char.Name
+local function applySilent()
+    if gun.gf and gun.orig and gun.gf.computeShot ~= gun.wrapped then
+        gun.gf.computeShot = gun.wrapped
+    end
 end
 
-RunSrv:BindToRenderStep("SA_LOCK1", Enum.RenderPriority.Camera.Value + 0.5, lockFn)
-RunSrv:BindToRenderStep("SA_LOCK2", Enum.RenderPriority.Camera.Value + 0.9, lockFn)
-RunSrv:BindToRenderStep("SA_LOCK3", Enum.RenderPriority.Camera.Value + 1.5, lockFn)
+task.spawn(function()
+    local ok, res = pcall(function()
+        local rw = game:GetService("ReplicatedStorage"):WaitForChild("RobRushWeapons", 30)
+        return require(rw:WaitForChild("GunFeel", 10))
+    end)
+    if ok and type(res) == "table" and type(res.computeShot) == "function" then
+        gun.gf = res
+        gun.orig = res.computeShot
+        gun.wrapped = wrappedComputeShot
+        gun.err = "ok"
+        applySilent()
+        gun.on = true
+    else
+        gun.err = tostring(res)
+    end
+    print("[SA-v38.0.0] silent patch:", gun.err, gun.on)
+end)
 
 setAimHold(CFG.enabled)
-
--- ============================================================
--- CAS (re-lock at the exact input moment)
--- ============================================================
-local okCAS = pcall(function()
-    CAS:BindActionAtPriority("SA_V36_SNAP", function(_, inputState)
-        if inputState ~= Enum.UserInputState.Begin then
-            return Enum.ContextActionResult.Pass
-        end
-        if not CFG.enabled or not playerAlive() then return Enum.ContextActionResult.Pass end
-        local t = getClosestTarget(); if not t then return Enum.ContextActionResult.Pass end
-        lockCamera(t)
-        stats.cas    = stats.cas + 1
-        stats.target = t.char.Name
-        return Enum.ContextActionResult.Pass
-    end, false, 3000, Enum.UserInputType.MouseButton1, Enum.UserInputType.Touch)
-end)
-print("[SA-v37.0.0] CAS:", okCAS)
 
 -- ============================================================
 -- BUTTONS
@@ -347,15 +353,15 @@ toggleBtn.MouseButton1Click:Connect(function()
         and Color3.fromRGB(160, 255, 160) or Color3.fromRGB(255, 160, 160)
 end)
 
--- Full close: removes camera lock, CAS action, render steps, all events and the GUI.
+-- Full close: restores GunFeel.computeShot, releases RMB, drops events and the GUI.
 local function shutdown()
     if not gui then return end
     CFG.enabled = false
     pcall(setAimHold, false)
-    pcall(function() CAS:UnbindAction("SA_V36_SNAP") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK1") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK2") end)
-    pcall(function() RunSrv:UnbindFromRenderStep("SA_LOCK3") end)
+    gun.on = false
+    if gun.gf and gun.orig and gun.gf.computeShot == gun.wrapped then
+        pcall(function() gun.gf.computeShot = gun.orig end)
+    end
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
@@ -364,7 +370,7 @@ local function shutdown()
     gui = nil
     pcall(function() g:Destroy() end)
     if prevEnv and prevEnv.__zenSilentV36Close == shutdown then prevEnv.__zenSilentV36Close = nil end
-    print("[SA-v37.0.0] closed")
+    print("[SA-v38.0.0] closed")
 end
 closeBtn.MouseButton1Click:Connect(shutdown)
 if prevEnv then prevEnv.__zenSilentV36Close = shutdown end
@@ -379,6 +385,7 @@ end))
 local lastT = 0
 track(RunSrv.RenderStepped:Connect(function()
     if not gui or not gui.Parent then return end
+    if gun.on and gun.gf and gun.gf.computeShot ~= gun.wrapped then applySilent() end
     local cam = getCam(); if not cam then return end
     local vp = cam.ViewportSize
     local center = Vector2.new(vp.X / 2, vp.Y / 2)
@@ -426,12 +433,12 @@ track(RunSrv.RenderStepped:Connect(function()
     if now - lastT > 0.15 then
         lastT = now
         toastText.Text = string.format(
-            "v37.0.0 | lock:%d cas:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
-            stats.locks, stats.cas, stats.hits, stats.heads, stats.kills, stats.lastHit,
+            "v38.0.0 | silent:%s shots:%d | hits:%d head:%d kill:%d (%s) | LMB:%s | Target:%s | %s",
+            gun.err, stats.shots, stats.hits, stats.heads, stats.kills, stats.lastHit,
             tostring(lmbHeld), stats.target,
             CFG.enabled and "ON" or "OFF"
         )
     end
 end))
 
-print("[SA-v37.0.0] READY. Camera freeze on the target's head. X or J = full close.")
+print("[SA-v38.0.0] READY. Silent aim: camera stays on the player's view. X or J = full close.")
